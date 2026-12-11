@@ -1,0 +1,156 @@
+--- a/packages/application/cvrp/src/main/src/solve_mip.cpp
++++ b/packages/application/cvrp/src/main/src/solve_mip.cpp
+@@ -8,8 +8,120 @@
+ #include "cvrp.hpp"
+ #include "node.hpp"
+ 
++#include <cstdlib>
++#include <fstream>
++#include <iomanip>
++#include <memory>
++
+ 
+ namespace RouteOpt::Application::CVRP {
++    namespace {
++        std::filesystem::path snapshotDirectory(const BbNode &node) {
++            const char *root = std::getenv("ROUTEOPT_EXPORT_DIR");
++            if (!root || !*root) return {};
++            static int captured = 0;
++            if (captured >= 8) return {};
++            ++captured;
++            const auto folder = std::filesystem::path(root) /
++                ("node-" + std::to_string(captured) + "-id-" + std::to_string(node.getIdx()));
++            std::filesystem::create_directories(folder);
++            return folder;
++        }
++
++        std::ofstream openSnapshot(const std::filesystem::path &path) {
++            std::ofstream file;
++            file.exceptions(std::ios::failbit | std::ios::badbit);
++            file.open(path);
++            file << std::setprecision(17);
++            return file;
++        }
++
++        void exportMIP(const std::filesystem::path &folder, const BbNode &node,
++                       Solver &solver, int dim, int master_columns, double incumbent,
++                       const std::vector<double> &pricing_duals, const std::vector<double> &master_duals) {
++            int rows, columns;
++            SAFE_SOLVER(solver.getNumRow(&rows))
++            SAFE_SOLVER(solver.getNumCol(&columns))
++            const auto &routes = node.getCols();
++            if (static_cast<int>(routes.size()) != columns) {
++                throw std::runtime_error("Invalid route-to-MPS mapping");
++            }
++
++            std::unique_ptr<GRBmodel, decltype(&GRBfreemodel)> model(solver.copyModel(), &GRBfreemodel);
++            if (!model) throw std::runtime_error("Unable to copy the route-pool MIP");
++            std::vector<char> types(columns, GRB_BINARY);
++            SAFE_SOLVER(GRBsetcharattrarray(model.get(), GRB_CHAR_ATTR_VTYPE, 0, columns, types.data()))
++            for (int row = 0; row < rows; ++row) {
++                const auto name = "row_" + std::to_string(row);
++                SAFE_SOLVER(GRBsetstrattrelement(model.get(), GRB_STR_ATTR_CONSTRNAME, row, name.c_str()))
++            }
++            for (int col = 0; col < columns; ++col) {
++                const auto name = "col_" + std::to_string(col);
++                SAFE_SOLVER(GRBsetstrattrelement(model.get(), GRB_STR_ATTR_VARNAME, col, name.c_str()))
++            }
++            SAFE_SOLVER(GRBupdatemodel(model.get()))
++            SAFE_SOLVER(GRBwrite(model.get(), (folder / "node.mps").string().c_str()))
++
++            std::vector<std::string> row_kind(rows, "other");
++            for (int row = 0; row < dim - 1; ++row) row_kind.at(row) = "customer";
++            row_kind.at(dim - 1) = "fleet_lower_bound";
++            for (const auto &cut : node.getRCCs()) row_kind.at(cut.idx_rcc) = "rounded_capacity_cut";
++            for (const auto &cut : node.getR1Cs()) row_kind.at(cut.idx_r1c) = "rank1_cut";
++            auto branch_file = openSnapshot(folder / "branches.csv");
++            branch_file << "from,to,edge_present,mps_row\n";
++            for (const auto &branch : node.getBrCs()) {
++                branch_file << branch.edge.first << ',' << branch.edge.second << ',' << branch.br_dir << ',';
++                if (branch.idx_brc >= 0) {
++                    row_kind.at(branch.idx_brc) = "branch";
++                    branch_file << "row_" << branch.idx_brc;
++                }
++                branch_file << '\n';
++            }
++
++            auto row_file = openSnapshot(folder / "duals.csv");
++            row_file << "mps_row,kind,customer,routeopt_pricing_dual,master_solver_dual\n";
++            for (int row = 0; row < rows; ++row) {
++                row_file << "row_" << row << ',' << row_kind[row] << ',';
++                if (row < dim - 1) row_file << row + 1;
++                row_file << ',';
++                if (pricing_duals.size() == static_cast<size_t>(rows)) row_file << pricing_duals[row];
++                row_file << ',';
++                if (master_duals.size() == static_cast<size_t>(rows)) row_file << master_duals[row];
++                row_file << '\n';
++            }
++
++            std::vector<double> costs(columns);
++            SAFE_SOLVER(solver.getObj(0, columns, costs.data()))
++            auto col_file = openSnapshot(folder / "routes.csv");
++            col_file << "mps_column,source,cost,customers\n";
++            for (int col = 0; col < columns; ++col) {
++                col_file << "col_" << col << ','
++                         << (col == 0 ? "artificial" : col < master_columns ? "master" : "enumerated") << ','
++                         << costs[col] << ',';
++                bool first = true;
++                for (const auto customer : routes[col].col_seq) {
++                    if (!first) col_file << ' ';
++                    col_file << customer;
++                    first = false;
++                }
++                col_file << '\n';
++            }
++            auto meta = openSnapshot(folder / "node.json");
++            meta << "{\n"
++                 << "  \"node_id\": " << node.getIdx() << ",\n"
++                 << "  \"depth\": " << node.getTreeSize() << ",\n"
++                 << "  \"customers\": " << dim - 1 << ",\n"
++                 << "  \"rows\": " << rows << ",\n"
++                 << "  \"master_columns\": " << master_columns << ",\n"
++                 << "  \"mip_columns\": " << columns << ",\n"
++                 << "  \"routeopt_node_bound\": " << node.getValue() << ",\n"
++                 << "  \"incumbent_objective\": " << incumbent << ",\n"
++                 << "  \"routeopt_mip_cutoff\": " << incumbent + round_up_tolerance << "\n"
++                 << "}\n";
++        }
++
++    }
++
+     void BbNode::solveMIP(double ub) {
+         int num_col;
+         SAFE_SOLVER(solver.getNumCol(&num_col))
+@@ -30,6 +142,16 @@
+     }
+ 
+     void CVRPSolver::terminateByMIP(BbNode *node) {
++        const auto snapshot_dir = snapshotDirectory(*node);
++        std::vector<double> master_duals;
++        int master_columns = 0;
++        if (!snapshot_dir.empty()) {
++            int row_count;
++            SAFE_SOLVER(node->refSolver().getNumRow(&row_count))
++            SAFE_SOLVER(node->refSolver().getNumCol(&master_columns))
++            master_duals.resize(row_count);
++            if (node->refSolver().getDual(0, row_count, master_duals.data()) != 0) master_duals.clear();
++        }
+         BbNode::regenerateEnumMat(node, nullptr, true, optimal_dual_vector);
+         auto col_size = node->getIndexColPool().size();
+         auto &deleted_columns_in_enumeration_pool = node->refDeletedColumnsInEnumerationColumnPool();
+@@ -52,6 +174,15 @@
+         std::cout << "mip: row= " << num_row << " col= " << num_col << " density= "
+                 << static_cast<double>(nz) / num_row / num_col * 100 << "%" << std::endl;
+ 
++        if (!snapshot_dir.empty()) {
++            exportMIP(snapshot_dir, *node, node->refSolver(), dim, master_columns,
++                      ub, optimal_dual_vector, master_duals);
++        }
++        if (const char *output = std::getenv("ROUTEOPT_EXPORT_DIR"); output && *output) {
++            // The capture runs receive a proven global optimum as the initial upper bound.
++            node->refIfTerminate() = true;
++            return;
++        }
+         node->solveMIP(ub);
+ 
+ 

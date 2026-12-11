@@ -1,0 +1,21 @@
+{
+  "pool_lp_value": 962.0276103543796,
+  "routeopt_node_bound_matches_pool_lp": true,
+  "pool_lp_dual": {
+    "dual_objective": 962.0276103543795,
+    "max_dual_sign_violation": 6.039613253960852e-14,
+    "min_reduced_cost": -3.979039320256561e-13
+  },
+  "routeopt_pricing_dual": {
+    "dual_objective": 962.0276103543796,
+    "max_dual_sign_violation": 0.0,
+    "min_reduced_cost": -4.547473508864641e-13,
+    "matches_pool_lp": true
+  },
+  "master_solver_dual": {
+    "dual_objective": 962.0276103543795,
+    "max_dual_sign_violation": 0.0,
+    "min_reduced_cost": -2.381158253072215,
+    "matches_pool_lp": false
+  }
+}

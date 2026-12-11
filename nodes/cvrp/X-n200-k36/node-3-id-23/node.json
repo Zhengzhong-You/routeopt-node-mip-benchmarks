@@ -1,0 +1,11 @@
+{
+  "node_id": 23,
+  "depth": 5,
+  "customers": 199,
+  "rows": 530,
+  "master_columns": 2143,
+  "mip_columns": 8440,
+  "routeopt_node_bound": 58560.848689688297,
+  "incumbent_objective": 58578,
+  "routeopt_mip_cutoff": 58577.000001
+}

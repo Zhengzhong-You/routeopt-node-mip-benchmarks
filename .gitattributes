@@ -1,0 +1,4 @@
+*.mps -text -diff
+*.csv text eol=lf
+*.json text eol=lf
+*.patch whitespace=-blank-at-eol,-blank-at-eof
